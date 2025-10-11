@@ -1,0 +1,269 @@
+#ifndef BNO055_USB_STICK_DECODER_HPP
+#define BNO055_USB_STICK_DECODER_HPP
+
+#include <algorithm>
+#include <cmath> // For M_PI, sin, cos
+#include <string>
+
+// ROS 2 Headers
+#include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/header.hpp>
+#include <geometry_msgs/msg/quaternion.hpp>
+#include <geometry_msgs/msg/vector3.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/magnetic_field.hpp>
+#include <sensor_msgs/msg/temperature.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+// ROS 1のtf::Transformdatatypesに相当するTF2ヘルパー
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Transform.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp> // tf2::convert() を使用
+
+// Local Headers
+#include <bno055_usb_stick_ros2/constants.hpp>
+
+// Boost Headers
+#include <boost/cstdint.hpp>
+
+namespace bno055_usb_stick {
+
+// --- カスタムROS 1メッセージに対応する構造体を定義 ---
+
+/**
+ * @brief BNO055のキャリブレーションステータス (bno055_usb_stick_msgs::CalibrationStatus に相当)
+ */
+struct CalibrationStatus {
+  boost::uint8_t system;
+  boost::uint8_t gyroscope;
+  boost::uint8_t accelerometer;
+  boost::uint8_t magnetometer;
+};
+
+/**
+ * @brief BNO055のオイラー角 (bno055_usb_stick_msgs::EulerAngles に相当)
+ */
+struct EulerAngles {
+  double heading;
+  double roll;
+  double pitch;
+};
+
+/**
+ * @brief BNO055 USB STICKからデコードされた全データ (bno055_usb_stick_msgs::Output に相当)
+ */
+struct BNO055Output {
+  std_msgs::msg::Header header;
+  geometry_msgs::msg::Vector3 acceleration;
+  geometry_msgs::msg::Vector3 magnetometer;
+  geometry_msgs::msg::Vector3 gyroscope;
+  EulerAngles euler_angles;
+  geometry_msgs::msg::Quaternion quaternion;
+  geometry_msgs::msg::Vector3 linear_acceleration;
+  geometry_msgs::msg::Vector3 gravity_vector;
+  double temperature;
+  CalibrationStatus calibration_status;
+};
+
+// -------------------------------------------------------------------
+
+class Decoder {
+public:
+  // ROS 2ではパラメータ設定はノード側で行うため、コンストラクタでframe_idを受け取るように変更
+  Decoder(const std::string &frame_id) : frame_id_(frame_id) {}
+
+  virtual ~Decoder() {}
+
+  /**
+   * @brief BNO055からの生のバイト列をデコードし、BNO055Output構造体に格納します。
+   * @param data BNO055データフレームの開始ポインタ
+   * @return BNO055Output デコードされたデータ構造体
+   */
+  BNO055Output decode(const boost::uint8_t *data) {
+    BNO055Output output;
+    
+    // ROS 2ではHeaderのstampとframe_idの付与はノード側で行われるため、ここでは行わない
+
+    output.acceleration = decodeAcc(data + Constants::ACC_POS);
+    output.magnetometer = decodeMag(data + Constants::MAG_POS);
+    output.gyroscope = decodeGyr(data + Constants::GYR_POS);
+    output.euler_angles = decodeEul(data + Constants::EUL_POS);
+    output.quaternion = decodeQua(data + Constants::QUA_POS);
+    output.linear_acceleration = decodeLia(data + Constants::LIA_POS);
+    output.gravity_vector = decodeGrv(data + Constants::GRV_POS);
+    output.temperature = decodeTemp(data + Constants::TEMP_POS);
+    output.calibration_status = decodeCalibStat(data + Constants::CALIB_STAT_POS);
+    return output;
+  }
+
+  /**
+   * @brief BNO055OutputをROS 2の geometry_msgs::msg::TransformStamped に変換します。
+   * * ROS 1の tf::StampedTransform に相当。tf2::Transform を使用。
+   */
+  static geometry_msgs::msg::TransformStamped toTFTransform(
+      const BNO055Output &output,
+      const std::string &frame_id,
+      const std::string &child_frame_id,
+      const bool do_invert) {
+    
+    geometry_msgs::msg::TransformStamped tf_stamped;
+    // Header (stamp/frame_id)は既にOutputに設定されていると仮定
+    tf_stamped.header = output.header; 
+    tf_stamped.header.frame_id = frame_id;
+    tf_stamped.child_frame_id = child_frame_id;
+
+    // geometry_msgs::msg::Quaternion から tf2::Quaternion に変換
+    tf2::Quaternion q;
+    tf2::fromMsg(output.quaternion, q);
+    
+    tf2::Transform transform(q, tf2::Vector3(0, 0, 0));
+    
+    if (do_invert) {
+      transform = transform.inverse();
+    }
+    
+    // tf2::Transform から geometry_msgs::msg::Transform に変換
+    tf2::toMsg(transform, tf_stamped.transform);
+    return tf_stamped;
+  }
+
+  /**
+   * @brief BNO055OutputをROS 2の sensor_msgs::msg::Imu に変換します。
+   */
+  static sensor_msgs::msg::Imu toImuMsg(const BNO055Output &output) {
+    sensor_msgs::msg::Imu imu;
+    imu.header = output.header;
+    imu.orientation = output.quaternion;
+    imu.angular_velocity = output.gyroscope;
+    imu.linear_acceleration = output.acceleration;
+
+    // 共分散行列を-1で初期化 (推定値がないことを示す)
+    // ROS 2のstd::arrayを使用
+    imu.orientation_covariance.fill(0.0);
+    imu.orientation_covariance[0] = -1.0;
+    
+    imu.angular_velocity_covariance.fill(0.0);
+    imu.angular_velocity_covariance[0] = -1.0;
+    
+    imu.linear_acceleration_covariance.fill(0.0);
+    imu.linear_acceleration_covariance[0] = -1.0;
+
+    return imu;
+  }
+
+  /**
+   * @brief BNO055OutputをROS 2の geometry_msgs::msg::PoseStamped に変換します。
+   */
+  static geometry_msgs::msg::PoseStamped toPoseMsg(const BNO055Output &output,
+                                              const std::string &frame_id) {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header = output.header;
+    pose.header.frame_id = frame_id; // frame_idを上書き
+    pose.pose.position.x = pose.pose.position.y = pose.pose.position.z = 0.;
+    pose.pose.orientation = output.quaternion;
+    return pose;
+  }
+
+  /**
+   * @brief BNO055OutputをROS 2の sensor_msgs::msg::MagneticField に変換します。
+   */
+  static sensor_msgs::msg::MagneticField toMagMsg(const BNO055Output &output) {
+    sensor_msgs::msg::MagneticField mag;
+    mag.header = output.header;
+    mag.magnetic_field = output.magnetometer;
+    mag.magnetic_field_covariance.fill(0.0); // ゼロで埋める
+    return mag;
+  }
+
+  /**
+   * @brief BNO055OutputをROS 2の sensor_msgs::msg::Temperature に変換します。
+   */
+  static sensor_msgs::msg::Temperature toTempMsg(const BNO055Output &output) {
+    sensor_msgs::msg::Temperature temp;
+    temp.header = output.header;
+    temp.temperature = output.temperature;
+    temp.variance = 0.;
+    return temp;
+  }
+
+private:
+  static geometry_msgs::msg::Vector3 decodeAcc(const boost::uint8_t *data) {
+    geometry_msgs::msg::Vector3 acc;
+    acc.x = decodeVal(data[1], data[0], Constants::ACC_DENOM);
+    acc.y = decodeVal(data[3], data[2], Constants::ACC_DENOM);
+    acc.z = decodeVal(data[5], data[4], Constants::ACC_DENOM);
+    return acc;
+  }
+
+  static geometry_msgs::msg::Vector3 decodeMag(const boost::uint8_t *data) {
+    geometry_msgs::msg::Vector3 mag;
+    mag.x = decodeVal(data[1], data[0], Constants::MAG_DENOM);
+    mag.y = decodeVal(data[3], data[2], Constants::MAG_DENOM);
+    mag.z = decodeVal(data[5], data[4], Constants::MAG_DENOM);
+    return mag;
+  }
+
+  static geometry_msgs::msg::Vector3 decodeGyr(const boost::uint8_t *data) {
+    geometry_msgs::msg::Vector3 gyr;
+    gyr.x = decodeVal(data[1], data[0], Constants::GYR_DENOM) * M_PI / 180.0;
+    gyr.y = decodeVal(data[3], data[2], Constants::GYR_DENOM) * M_PI / 180.0;
+    gyr.z = decodeVal(data[5], data[4], Constants::GYR_DENOM) * M_PI / 180.0;
+    return gyr;
+  }
+
+  static EulerAngles decodeEul(const boost::uint8_t *data) {
+    EulerAngles eul;
+    eul.heading = decodeVal(data[1], data[0], Constants::EUL_DENOM) * M_PI / 180.0;
+    eul.roll = decodeVal(data[3], data[2], Constants::EUL_DENOM) * M_PI / 180.0;
+    eul.pitch = decodeVal(data[5], data[4], Constants::EUL_DENOM) * M_PI / 180.0;
+    return eul;
+  }
+
+  static geometry_msgs::msg::Quaternion decodeQua(const boost::uint8_t *data) {
+    geometry_msgs::msg::Quaternion qua;
+    qua.w = decodeVal(data[1], data[0], Constants::QUA_DENOM);
+    qua.x = decodeVal(data[3], data[2], Constants::QUA_DENOM);
+    qua.y = decodeVal(data[5], data[4], Constants::QUA_DENOM);
+    qua.z = decodeVal(data[7], data[6], Constants::QUA_DENOM);
+    return qua;
+  }
+
+  static geometry_msgs::msg::Vector3 decodeLia(const boost::uint8_t *data) {
+    geometry_msgs::msg::Vector3 lia;
+    lia.x = decodeVal(data[1], data[0], Constants::LIA_DENOM);
+    lia.y = decodeVal(data[3], data[2], Constants::LIA_DENOM);
+    lia.z = decodeVal(data[5], data[4], Constants::LIA_DENOM);
+    return lia;
+  }
+
+  static geometry_msgs::msg::Vector3 decodeGrv(const boost::uint8_t *data) {
+    geometry_msgs::msg::Vector3 grv;
+    grv.x = decodeVal(data[1], data[0], Constants::GRV_DENOM);
+    grv.y = decodeVal(data[3], data[2], Constants::GRV_DENOM);
+    grv.z = decodeVal(data[5], data[4], Constants::GRV_DENOM);
+    return grv;
+  }
+
+  static double decodeTemp(const boost::uint8_t *data) { return data[0] / Constants::TEMP_DENOM; }
+
+  static CalibrationStatus decodeCalibStat(const boost::uint8_t *data) {
+    CalibrationStatus calib_stat;
+    calib_stat.system = (*data >> 6) & 0x3;
+    calib_stat.gyroscope = (*data >> 4) & 0x3;
+    calib_stat.accelerometer = (*data >> 2) & 0x3;
+    calib_stat.magnetometer = *data & 0x3;
+    return calib_stat;
+  }
+
+  static double decodeVal(const boost::uint8_t msb, const boost::uint8_t lsb, const double denom) {
+    // ROS 1のboost::int16_tを標準のint16_tに置き換え
+    return static_cast<double>(static_cast<int16_t>((static_cast<int16_t>(msb) << 8) | lsb)) / denom;
+  }
+
+private:
+  const std::string frame_id_;
+};
+} // namespace bno055_usb_stick
+
+#endif // BNO055_USB_STICK_DECODER_HPP
+

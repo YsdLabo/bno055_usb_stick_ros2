@@ -1,0 +1,10 @@
+build/
+install/
+log/
+.clang-tidy
+.cproject
+.project
+.vscode/
+
+*.swp
+*~

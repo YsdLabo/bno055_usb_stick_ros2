@@ -1,0 +1,142 @@
+#ifndef BNO055_USB_STICK_MATCH_CONDITIONS_HPP
+#define BNO055_USB_STICK_MATCH_CONDITIONS_HPP
+
+#include <algorithm>
+#include <utility>
+#include <cstddef> // std::size_t, std::min
+#include <array>   // std::array の利用
+#include <cstdint> // std::uint8_t を間接的にサポート
+//#include <type_traits> // 将来的な std::is_match_condition の利用を想定
+#include <boost/type_traits/integral_constant.hpp>
+
+namespace bno055_usb_stick {
+
+/**
+ * @brief BNO055からのコマンド応答パケットの終了条件をチェックします。
+ * 応答パケットの形式: [0xaa] [LENGTH] [PAYLOAD...] [0x0d 0x0a]
+ * これは Boost.ASIO のカスタムマッチ条件のインターフェースに準拠しています。
+ */
+struct ResponseCondition {
+  template < typename Iterator >
+  std::pair< Iterator, bool > operator()(const Iterator begin, const Iterator end) {
+    using Value = typename Iterator::value_type;
+    using Result = std::pair< Iterator, bool >;
+
+    // boost::array を std::array に置き換え
+    static const std::array< Value, 1 > prefix = {static_cast< Value >(0xaa)};
+    static const std::array< Value, 2 > suffix = {static_cast< Value >(0x0d),
+                                                    static_cast< Value >(0x0a)};
+
+    // find a prefix of response (0xaa)
+    const Iterator response_begin(std::search(begin, end, prefix.begin(), prefix.end()));
+    if (response_begin == end) {
+      // プレフィックスが見つからなかった場合。最後にプレフィックス長-1バイトを残して終了。
+      const auto searched_length = static_cast<std::size_t>(end - begin);
+      return Result(end - std::min< std::size_t >(searched_length, prefix.size() - 1), false);
+    }
+
+    // find the length of response following the prefix
+    const std::size_t buffer_length(static_cast<std::size_t>(end - response_begin));
+    if (buffer_length <= prefix.size()) {
+      // 応答長を示すバイト(LENGTH)がまだ受信されていない場合、またはプレフィックスのみの場合。
+      return Result(response_begin, false);
+    }
+
+    // response_begin + prefix.size() は LENGTH バイトの位置
+    // LENGTHバイト自体がパケットの全長
+    const std::size_t response_length = *(response_begin + prefix.size());
+
+    // find a suffix of response
+    if (response_length <= buffer_length) {
+      const Iterator response_end(response_begin + response_length);
+      
+      // サフィックス(0x0d 0x0a)がパケットの末尾に存在するかチェック
+      if (std::equal(suffix.begin(), suffix.end(), response_end - suffix.size())) {
+        // 完全な応答パケットが見つかった。
+        return Result(response_end, true);
+      }
+      
+      // サフィックスが見つからなかった場合 (パケット破損の可能性)
+      // 次のバイトから再検索を開始
+      return operator()(response_begin + 1, end);
+    }
+
+    // データが不足しているが、バッファの残りの部分に別の完全な応答が含まれている可能性をチェック
+    const Result result_rest(operator()(response_begin + 1, end));
+    if (result_rest.second) {
+      // バッファの残りの部分に完全な応答が見つかった
+      return result_rest;
+    }
+    // 応答の残りのデータが到着するのを待つため、見つかったプレフィックスを再評価
+    return Result(response_begin, false);
+  }
+};
+
+/**
+ * @brief BNO055からのデータストリームパケットの終了条件をチェックします。
+ * データパケットの形式: [0xaa 0x38 0x01 0x00 0x86] [PAYLOAD (0x38-5)] [0x0d 0x0a]
+ * これは Boost.ASIO のカスタムマッチ条件のインターフェースに準拠しています。
+ */
+struct DataCondition {
+  template < typename Iterator >
+  std::pair< Iterator, bool > operator()(Iterator begin, Iterator end) {
+    using Value = typename Iterator::value_type;
+    using Result = std::pair< Iterator, bool >;
+
+    // boost::array を std::array に置き換え
+    static const std::array< Value, 5 > header = {
+        static_cast< Value >(0xaa), static_cast< Value >(0x38), static_cast< Value >(0x01),
+        static_cast< Value >(0x00), static_cast< Value >(0x86)};
+    static const std::size_t data_length = header[1]; // 0x38 (全体の長さ)
+    static const std::array< Value, 2 > suffix = {static_cast< Value >(0x0d),
+                                                    static_cast< Value >(0x0a)};
+
+    // find a header of data
+    const Iterator data_begin(std::search(begin, end, header.begin(), header.end()));
+    if (data_begin == end) {
+      // ヘッダーが見つからなかった場合。最後にヘッダー長-1バイトを残して終了。
+      const auto searched_length = static_cast<std::size_t>(end - begin);
+      return Result(end - std::min< std::size_t >(searched_length, header.size() - 1), false);
+    }
+
+    // find a suffix of data
+    const std::size_t buffer_length(static_cast<std::size_t>(end - data_begin));
+    
+    // データ長がバッファ長以下であるかチェック
+    if (data_length <= buffer_length) {
+      const Iterator data_end(data_begin + data_length);
+      
+      // サフィックス(0x0d 0x0a)がパケットの末尾に存在するかチェック
+      if (std::equal(suffix.begin(), suffix.end(), data_end - suffix.size())) {
+        // 完全なデータパケットが見つかった。
+        return Result(data_end, true);
+      }
+      
+      // サフィックスが見つからなかった場合 (パケット破損の可能性)
+      // 次のバイトから再検索を開始
+      return operator()(data_begin + 1, end);
+    }
+
+    // データが不足しているが、バッファの残りの部分に別の完全なデータが含まれている可能性をチェック
+    const Result result_rest(operator()(data_begin + 1, end));
+    if (result_rest.second) {
+      // バッファの残りの部分に完全なデータが見つかった
+      return result_rest;
+    }
+    // データパケットの残りのデータが到着するのを待つため、見つかったヘッダーを再評価
+    return Result(data_begin, false);
+  }
+};
+} // namespace bno055_usb_stick
+
+// 元のBoost.ASIO特有のテンプレート特殊化は、Boostへの依存性を排除するため削除しました。
+// ROS 2でBoost.ASIOを使用する場合、この特殊化をboost名前空間内で再定義する必要があります。
+//namespace boost {
+//  namespace asio {
+//    template <> struct is_match_condition< bno055_usb_stick::ResponseCondition > : boost::true_type {};
+//    template <> struct is_match_condition< bno055_usb_stick::DataCondition > : boost::true_type {};
+//  }
+//}
+
+#endif // BNO055_USB_STICK_MATCH_CONDITIONS_HPP
+
