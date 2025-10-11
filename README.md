@@ -1,8 +1,8 @@
-bno055_usb_stick
+<h1>bno055_usb_stick_ros2</h1>
 
-Published Topics
-output (bno055_usb_stick_ros2_msgs/msg/Output)
-imu (sensor_msgs/msg/Imu)
+<h2>Published Topics</h2>
+<p>output (bno055_usb_stick_ros2_msgs/msg/Output)</p>
+<p>imu (sensor_msgs/msg/Imu)</p>
 pose (geometry_msgs/msg/PoseStamped)
 magnetic_field (sensor_msgs/msg/MagneticField)
 temperature (sensor_msgs/msg/Temperature)
